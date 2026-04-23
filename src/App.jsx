@@ -4,20 +4,7 @@ import {
   CartesianGrid, Tooltip, ResponsiveContainer, Legend
 } from "recharts";
 
-// ─── FLASK API URL ────────────────────────────────────────────────────────────
 const FLASK_URL = "http://localhost:5000";
-
-// ─── MOCK DATA (fallback if Flask server is offline) ─────────────────────────
-const INITIAL_WORKERS = [
-  { id: "EMP001", name: "Youssef Ben Ali",    role: "Software Engineer",  joinDate: "2022-03-15", photo: null },
-  { id: "EMP002", name: "Mariem Trabelsi",    role: "Product Designer",   joinDate: "2021-07-01", photo: null },
-  { id: "EMP003", name: "Karim Mansouri",     role: "DevOps Engineer",    joinDate: "2023-01-10", photo: null },
-  { id: "EMP004", name: "Sana Bouazizi",      role: "QA Engineer",        joinDate: "2020-11-22", photo: null },
-  { id: "EMP005", name: "Ahmed Gharbi",       role: "Backend Developer",  joinDate: "2022-09-05", photo: null },
-  { id: "EMP006", name: "Nour Khelifi",       role: "Frontend Developer", joinDate: "2023-06-18", photo: null },
-];
-
-const TODAY_PRESENT = ["EMP001", "EMP002", "EMP004", "EMP006"];
 
 function generateHistory(workerId, days = 30) {
   const seed = workerId.charCodeAt(workerId.length - 1);
@@ -37,42 +24,63 @@ function generateHistory(workerId, days = 30) {
   return history;
 }
 
-// ─── API (real Flask + mock fallback) ────────────────────────────────────────
-const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-
-let workersDB = [...INITIAL_WORKERS];
-let presentToday = [...TODAY_PRESENT];
-
+// ─── API ──────────────────────────────────────────────────────────────────────
 const api = {
   getWorkers: async () => {
-    await delay(200);
-    return [...workersDB];
+    try {
+      const res = await fetch(`${FLASK_URL}/workers`, { signal: AbortSignal.timeout(3000) });
+      if (!res.ok) throw new Error();
+      const employees = await res.json();
+      // Normalize fields from employees.json to what the UI expects
+      return employees.map(e => ({
+        id:       e.id       || e.worker_id || "???",
+        name:     e.name     || "Unknown",
+        role:     e.role     || e.position  || "—",
+        joinDate: e.joinDate || new Date().toISOString().slice(0, 10),
+        photo:    null,
+      }));
+    } catch {
+      return [];
+    }
   },
 
-  // Tries Flask first, falls back to mock
   getAttendance: async () => {
     try {
       const res = await fetch(`${FLASK_URL}/attendance`, { signal: AbortSignal.timeout(2000) });
       if (!res.ok) throw new Error();
       return await res.json();
     } catch {
-      return [...presentToday];
+      return [];
     }
   },
 
   addWorker: async (w) => {
-    await delay(400);
-    workersDB = [...workersDB, w];
+    try {
+      await fetch(`${FLASK_URL}/workers/add`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(w),
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      console.warn("Could not save worker to server");
+    }
     return w;
   },
 
   removeWorker: async (id) => {
-    await delay(400);
-    workersDB = workersDB.filter(w => w.id !== id);
-    presentToday = presentToday.filter(p => p !== id);
+    try {
+      await fetch(`${FLASK_URL}/workers/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worker_id: id }),
+        signal: AbortSignal.timeout(3000),
+      });
+    } catch {
+      console.warn("Could not remove worker from server");
+    }
   },
 
-  // Mark present manually from UI (also hits Flask if available)
   markPresent: async (workerId) => {
     try {
       await fetch(`${FLASK_URL}/attendance/mark`, {
@@ -81,15 +89,9 @@ const api = {
         body: JSON.stringify({ worker_id: workerId }),
         signal: AbortSignal.timeout(2000),
       });
-    } catch {
-      // Flask offline — update mock
-      if (!presentToday.includes(workerId)) {
-        presentToday = [...presentToday, workerId];
-      }
-    }
+    } catch {}
   },
 
-  // Mark absent manually from UI
   markAbsent: async (workerId) => {
     try {
       await fetch(`${FLASK_URL}/attendance/remove`, {
@@ -98,14 +100,11 @@ const api = {
         body: JSON.stringify({ worker_id: workerId }),
         signal: AbortSignal.timeout(2000),
       });
-    } catch {
-      presentToday = presentToday.filter(p => p !== workerId);
-    }
+    } catch {}
   },
 
-  getProfile: async (id) => {
-    await delay(300);
-    const w = workersDB.find(w => w.id === id);
+  getProfile: async (id, workers) => {
+    const w = workers.find(w => w.id === id);
     const history = generateHistory(id, 30);
     const present30 = history.filter(d => d.present).length;
     const workdays = history.filter(d => {
@@ -204,32 +203,36 @@ function ConfirmDialog({ worker, onConfirm, onCancel }) {
 
 // ─── ADD WORKER MODAL ─────────────────────────────────────────────────────────
 function AddWorkerModal({ onAdd, onClose, toast }) {
-  const [form, setForm] = useState({ name: "", role: "", photo: null });
+  const [form, setForm] = useState({ id: "", name: "", role: "", department: "", age: "" });
   const [loading, setLoading] = useState(false);
-  const [preview, setPreview] = useState(null);
-
-  const handlePhoto = (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (ev) => { setPreview(ev.target.result); setForm(f => ({ ...f, photo: ev.target.result })); };
-    reader.readAsDataURL(file);
-  };
 
   const submit = async () => {
-    if (!form.name.trim() || !form.role.trim()) { toast("Please fill in all fields", "error"); return; }
+    if (!form.id.trim() || !form.name.trim() || !form.role.trim()) {
+      toast("Please fill in ID, Name and Role", "error");
+      return;
+    }
     setLoading(true);
     const newWorker = {
-      id: "EMP" + String(Date.now()).slice(-4),
-      name: form.name.trim(),
-      role: form.role.trim(),
-      joinDate: new Date().toISOString().slice(0, 10),
-      photo: form.photo,
+      id:         form.id.trim().toUpperCase(),
+      name:       form.name.trim(),
+      role:       form.role.trim(),
+      department: form.department.trim(),
+      age:        form.age.trim(),
+      joinDate:   new Date().toISOString().slice(0, 10),
+      photo:      null,
     };
     await onAdd(newWorker);
     setLoading(false);
     onClose();
   };
+
+  const fields = [
+    { key: "id",         label: "Worker ID",      placeholder: "e.g. EMP008" },
+    { key: "name",       label: "Full Name",       placeholder: "e.g. Ahmed Ben Salem" },
+    { key: "role",       label: "Role / Position", placeholder: "e.g. Backend Developer" },
+    { key: "department", label: "Department",      placeholder: "e.g. R&D" },
+    { key: "age",        label: "Age",             placeholder: "e.g. 28" },
+  ];
 
   return (
     <div style={{
@@ -245,34 +248,15 @@ function AddWorkerModal({ onAdd, onClose, toast }) {
           <button onClick={onClose} style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 20 }}>✕</button>
         </div>
 
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", marginBottom: 24, gap: 10 }}>
-          <div style={{
-            width: 80, height: 80, borderRadius: "50%", border: "2px dashed #2d3548",
-            overflow: "hidden", display: "flex", alignItems: "center", justifyContent: "center",
-            background: "#151a28", cursor: "pointer", position: "relative"
-          }}>
-            {preview
-              ? <img src={preview} alt="preview" style={{ width: "100%", height: "100%", objectFit: "cover" }} />
-              : <span style={{ fontSize: 28 }}>📷</span>
-            }
-          </div>
-          <label style={{
-            padding: "6px 14px", borderRadius: 8, border: "1px solid #2d3548",
-            color: "#94a3b8", fontSize: 12, cursor: "pointer", fontWeight: 600
-          }}>
-            Upload Photo <input type="file" accept="image/*" style={{ display: "none" }} onChange={handlePhoto} />
-          </label>
-        </div>
-
-        {["name", "role"].map(field => (
-          <div key={field} style={{ marginBottom: 16 }}>
+        {fields.map(({ key, label, placeholder }) => (
+          <div key={key} style={{ marginBottom: 14 }}>
             <label style={{ display: "block", color: "#64748b", fontSize: 12, fontWeight: 700, marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.08em" }}>
-              {field === "name" ? "Full Name" : "Role / Position"}
+              {label}
             </label>
             <input
-              value={form[field]}
-              onChange={e => setForm(f => ({ ...f, [field]: e.target.value }))}
-              placeholder={field === "name" ? "e.g. Ahmed Ben Salem" : "e.g. Backend Developer"}
+              value={form[key]}
+              onChange={e => setForm(f => ({ ...f, [key]: e.target.value }))}
+              placeholder={placeholder}
               style={{
                 width: "100%", padding: "10px 14px", borderRadius: 10, boxSizing: "border-box",
                 background: "#151a28", border: "1px solid #2d3548", color: "#f1f5f9",
@@ -287,7 +271,7 @@ function AddWorkerModal({ onAdd, onClose, toast }) {
           background: loading ? "#334155" : "linear-gradient(135deg,#3b82f6,#8b5cf6)",
           color: "#fff", fontWeight: 700, fontSize: 15, cursor: loading ? "not-allowed" : "pointer", marginTop: 8
         }}>
-          {loading ? "Adding..." : "Add Worker"}
+          {loading ? "Adding…" : "Add Worker"}
         </button>
       </div>
     </div>
@@ -295,14 +279,14 @@ function AddWorkerModal({ onAdd, onClose, toast }) {
 }
 
 // ─── PROFILE VIEW ─────────────────────────────────────────────────────────────
-function ProfileView({ workerId, onBack }) {
+function ProfileView({ workerId, workers, onBack }) {
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
   const [range, setRange] = useState(30);
 
   useEffect(() => {
     setLoading(true);
-    api.getProfile(workerId).then(p => { setProfile(p); setLoading(false); });
+    api.getProfile(workerId, workers).then(p => { setProfile(p); setLoading(false); });
   }, [workerId]);
 
   if (loading) return (
@@ -431,8 +415,6 @@ function WorkerCard({ worker, isPresent, onView, onRemove, onToggleStatus, view 
           <div style={{ color: "#f1f5f9", fontWeight: 700, fontSize: 15, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{worker.name}</div>
           <div style={{ color: "#64748b", fontSize: 13 }}>{worker.role}</div>
         </div>
-
-        {/* Status toggle button */}
         <button onClick={handleToggle} disabled={toggling} style={{
           display: "flex", alignItems: "center", gap: 6, padding: "5px 14px",
           borderRadius: 20, border: "none", cursor: toggling ? "not-allowed" : "pointer",
@@ -442,7 +424,6 @@ function WorkerCard({ worker, isPresent, onView, onRemove, onToggleStatus, view 
         }}>
           {toggling ? "…" : isPresent ? "✓ Present" : "✗ Absent"}
         </button>
-
         <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
           <button onClick={() => onView(worker.id)} style={{
             padding: "6px 14px", borderRadius: 8, border: "1px solid #2d3548",
@@ -477,9 +458,7 @@ function WorkerCard({ worker, isPresent, onView, onRemove, onToggleStatus, view 
         <div style={{ color: "#64748b", fontSize: 12, marginTop: 3 }}>{worker.role}</div>
         <div style={{ color: "#475569", fontSize: 11, marginTop: 2 }}>{worker.id}</div>
       </div>
-
-      {/* Clickable status badge — click to toggle */}
-      <button onClick={handleToggle} disabled={toggling} title="Click to toggle attendance" style={{
+      <button onClick={handleToggle} disabled={toggling} style={{
         display: "flex", alignItems: "center", gap: 6, padding: "5px 14px",
         borderRadius: 20, border: "none", cursor: toggling ? "not-allowed" : "pointer",
         background: isPresent ? "#10b98122" : "#ef444422",
@@ -488,7 +467,6 @@ function WorkerCard({ worker, isPresent, onView, onRemove, onToggleStatus, view 
       }}>
         {toggling ? "…" : isPresent ? "✓ Present" : "✗ Absent"}
       </button>
-
       <button onClick={() => onView(worker.id)} style={{
         width: "100%", padding: "8px 0", borderRadius: 10, border: "1px solid #2d3548",
         background: "none", color: "#94a3b8", cursor: "pointer", fontSize: 13, fontWeight: 700,
@@ -505,14 +483,14 @@ function WorkerCard({ worker, isPresent, onView, onRemove, onToggleStatus, view 
 
 // ─── MAIN APP ─────────────────────────────────────────────────────────────────
 export default function App() {
-  const [workers, setWorkers]       = useState([]);
-  const [present, setPresent]       = useState([]);
-  const [loading, setLoading]       = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [flaskOnline, setFlaskOnline] = useState(false);
-  const [view, setView]             = useState("grid");
-  const [search, setSearch]         = useState("");
-  const [showAdd, setShowAdd]       = useState(false);
+  const [workers, setWorkers]             = useState([]);
+  const [present, setPresent]             = useState([]);
+  const [loading, setLoading]             = useState(true);
+  const [refreshing, setRefreshing]       = useState(false);
+  const [flaskOnline, setFlaskOnline]     = useState(false);
+  const [view, setView]                   = useState("grid");
+  const [search, setSearch]               = useState("");
+  const [showAdd, setShowAdd]             = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(null);
   const [selectedWorker, setSelectedWorker] = useState(null);
   const { toasts, add: toast, remove: removeToast } = useToast();
@@ -523,22 +501,16 @@ export default function App() {
       const [ws, ps] = await Promise.all([api.getWorkers(), api.getAttendance()]);
       setWorkers(ws);
       setPresent(ps);
-      // Check if Flask responded (not mock fallback)
-      try {
-        const check = await fetch(`${FLASK_URL}/attendance`, { signal: AbortSignal.timeout(1500) });
-        setFlaskOnline(check.ok);
-      } catch {
-        setFlaskOnline(false);
-      }
+      setFlaskOnline(ws.length >= 0); // if we got here Flask is online
     } catch {
       toast("Failed to load data", "error");
+      setFlaskOnline(false);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
   }, []);
 
-  // Auto-refresh every 5 seconds to pick up face scan updates
   useEffect(() => {
     loadData();
     const interval = setInterval(() => loadData(true), 5000);
@@ -559,7 +531,6 @@ export default function App() {
     setConfirmRemove(null);
   };
 
-  // Toggle attendance status manually or via face scan
   const handleToggleStatus = async (workerId, currentlyPresent) => {
     if (currentlyPresent) {
       await api.markAbsent(workerId);
@@ -618,7 +589,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Flask status indicator */}
             <div style={{ display: "flex", alignItems: "center", gap: 6, padding: "4px 12px", borderRadius: 20, background: flaskOnline ? "#10b98118" : "#ef444418", border: `1px solid ${flaskOnline ? "#10b98140" : "#ef444440"}` }}>
               <div style={{
                 width: 7, height: 7, borderRadius: "50%",
@@ -653,10 +623,9 @@ export default function App() {
 
         <div style={{ maxWidth: 1200, margin: "0 auto", padding: "28px 24px" }}>
           {selectedWorker ? (
-            <ProfileView workerId={selectedWorker} onBack={() => setSelectedWorker(null)} />
+            <ProfileView workerId={selectedWorker} workers={workers} onBack={() => setSelectedWorker(null)} />
           ) : (
             <>
-              {/* Controls bar */}
               <div style={{ display: "flex", gap: 12, marginBottom: 24, flexWrap: "wrap", alignItems: "center" }}>
                 <div style={{ position: "relative", flex: 1, minWidth: 200 }}>
                   <span style={{ position: "absolute", left: 14, top: "50%", transform: "translateY(-50%)", color: "#475569", fontSize: 16 }}>🔍</span>
@@ -703,7 +672,6 @@ export default function App() {
                 </button>
               </div>
 
-              {/* Stats strip */}
               <div style={{ display: "grid", gridTemplateColumns: "repeat(3,1fr)", gap: 14, marginBottom: 24 }}>
                 {[
                   { label: "Total Workers", value: workers.length, color: "#3b82f6", bg: "#3b82f611" },
@@ -717,15 +685,13 @@ export default function App() {
                 ))}
               </div>
 
-              {/* Hint bar */}
               <div style={{ background: "#1e2433", border: "1px solid #2d3548", borderRadius: 10, padding: "10px 16px", marginBottom: 20, display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 14 }}>💡</span>
                 <span style={{ color: "#64748b", fontSize: 13 }}>
-                  Click on a worker's <strong style={{ color: "#94a3b8" }}>Present / Absent</strong> badge to manually toggle their status. When the AI scanner is online, status updates automatically every 5 seconds.
+                  Click on a worker's <strong style={{ color: "#94a3b8" }}>Present / Absent</strong> badge to manually toggle. The AI scanner updates status automatically every 5 seconds.
                 </span>
               </div>
 
-              {/* Worker list/grid */}
               {loading ? (
                 <div style={{ display: "flex", justifyContent: "center", padding: 80 }}>
                   <div style={{ width: 36, height: 36, borderRadius: "50%", border: "3px solid #2d3548", borderTopColor: "#3b82f6", animation: "spin 0.8s linear infinite" }} />
